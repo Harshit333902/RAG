@@ -1,21 +1,16 @@
-# from langchain.document_loaders import DirectoryLoader
-from langchain_community.document_loaders import DirectoryLoader
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.schema import Document
-# from langchain.embeddings import OpenAIEmbeddings
-from langchain_openai import OpenAIEmbeddings
+from langchain_community.document_loaders import TextLoader
+import glob
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.documents import Document
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import Chroma
-import openai 
 from dotenv import load_dotenv
 import os
 import shutil
+import time
 
 # Load environment variables. Assumes that project contains .env file with API keys
 load_dotenv()
-#---- Set OpenAI API key 
-# Change environment variable name from "OPENAI_API_KEY" to the name given in 
-# your .env file.
-openai.api_key = os.environ['OPENAI_API_KEY']
 
 CHROMA_PATH = "chroma"
 DATA_PATH = "data/books"
@@ -32,8 +27,10 @@ def generate_data_store():
 
 
 def load_documents():
-    loader = DirectoryLoader(DATA_PATH, glob="*.md")
-    documents = loader.load()
+    documents = []
+    for filepath in glob.glob(os.path.join(DATA_PATH, "*.md")):
+        loader = TextLoader(filepath, encoding="utf-8")
+        documents.extend(loader.load())
     return documents
 
 
@@ -47,9 +44,10 @@ def split_text(documents: list[Document]):
     chunks = text_splitter.split_documents(documents)
     print(f"Split {len(documents)} documents into {len(chunks)} chunks.")
 
-    document = chunks[10]
-    print(document.page_content)
-    print(document.metadata)
+    if len(chunks) > 10:
+        document = chunks[10]
+        print(document.page_content)
+        print(document.metadata)
 
     return chunks
 
@@ -59,11 +57,39 @@ def save_to_chroma(chunks: list[Document]):
     if os.path.exists(CHROMA_PATH):
         shutil.rmtree(CHROMA_PATH)
 
-    # Create a new DB from the documents.
-    db = Chroma.from_documents(
-        chunks, OpenAIEmbeddings(), persist_directory=CHROMA_PATH
-    )
-    db.persist()
+    embedding_function = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+
+    # Process in small batches to stay within Gemini free tier rate limit (100 req/min)
+    BATCH_SIZE = 50
+    total_batches = (len(chunks) + BATCH_SIZE - 1) // BATCH_SIZE
+
+    def embed_with_retry(func, *args, max_retries=3, **kwargs):
+        for attempt in range(max_retries):
+            try:
+                return func(*args, **kwargs)
+            except Exception as e:
+                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                    wait = 60 * (attempt + 1)
+                    print(f"  Rate limited. Waiting {wait}s before retry {attempt+1}/{max_retries}...")
+                    time.sleep(wait)
+                else:
+                    raise
+        raise Exception("Max retries exceeded")
+
+    # Create DB with first batch
+    first_batch = chunks[:BATCH_SIZE]
+    print(f"Processing batch 1/{total_batches} ({len(first_batch)} chunks)...")
+    db = embed_with_retry(Chroma.from_documents, first_batch, embedding_function, persist_directory=CHROMA_PATH)
+
+    # Add remaining batches with delay
+    for i in range(BATCH_SIZE, len(chunks), BATCH_SIZE):
+        batch_num = (i // BATCH_SIZE) + 1
+        batch = chunks[i:i + BATCH_SIZE]
+        print(f"Waiting 65s for rate limit reset...")
+        time.sleep(65)
+        print(f"Processing batch {batch_num}/{total_batches} ({len(batch)} chunks)...")
+        embed_with_retry(db.add_documents, batch)
+
     print(f"Saved {len(chunks)} chunks to {CHROMA_PATH}.")
 
 
